@@ -535,7 +535,6 @@ class SyncToAsync(Generic[_P, _R]):
     async def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         __traceback_hide__ = True  # noqa: F841
         loop = asyncio.get_running_loop()
-        calling_task = asyncio.current_task()
 
         # Work out what thread to run the code in
         if self._thread_sensitive:
@@ -584,6 +583,12 @@ class SyncToAsync(Generic[_P, _R]):
         # and kwargs bound.
         child = functools.partial(self.func, *args, **kwargs)
 
+        # A traceback on either side of the bridge can outlive the call.
+        # Only the running worker should hold a strong reference to the task.
+        calling_task = asyncio.current_task()
+        task_ref = weakref.ref(calling_task) if calling_task is not None else None
+        del calling_task
+
         # On the worker thread, thread_handler runs ``func(child)``. ``func``
         # enters ``context`` (via context.run); then, inside it, ``run_child``
         # re-homes any Local storage to the worker thread so it stays visible
@@ -594,12 +599,13 @@ class SyncToAsync(Generic[_P, _R]):
                 # child task could inherit from its parent. Restore it after
                 # nested bridges and do not retain tasks on idle workers.
                 previous_task = getattr(self.threadlocal, "current_task", None)
-                self.threadlocal.current_task = calling_task
+                self.threadlocal.current_task = task_ref() if task_ref else None
                 try:
                     _restore_context(context)
                     return child()
                 finally:
                     self.threadlocal.current_task = previous_task
+                    del previous_task
 
             return context.run(run_child)
 

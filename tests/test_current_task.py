@@ -1,12 +1,19 @@
 import asyncio
 import contextvars
+import gc
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 
-from asgiref.sync import async_to_sync, get_current_task, sync_to_async
+from asgiref.sync import (
+    ThreadSensitiveContext,
+    async_to_sync,
+    get_current_task,
+    sync_to_async,
+)
 
 
 def test_no_task_in_synchronous_code() -> None:
@@ -113,6 +120,37 @@ async def test_cancelled_call_retains_identity_until_worker_finishes() -> None:
             await asyncio.gather(task, return_exceptions=True)
         assert await asyncio.wrap_future(executor.submit(get_current_task)) is None
     assert identities == [task, task]
+
+
+@pytest.mark.asyncio
+async def test_worker_traceback_does_not_retain_cancelled_task() -> None:
+    """A late read error must not keep the disconnected request alive (#635)."""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    error = OSError("read failed")
+
+    def read() -> None:
+        loop.call_soon_threadsafe(started.set)
+        release.wait(5)
+        raise error
+
+    async with ThreadSensitiveContext():
+        task = asyncio.create_task(sync_to_async(read)())
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+
+    # The worker has finished. Keep its traceback, as a logger might.
+    assert error.__traceback__ is not None
+    task_ref = weakref.ref(task)
+    del task
+    gc.collect()
+    assert task_ref() is None
 
 
 @pytest.mark.asyncio
